@@ -208,6 +208,7 @@ Router.patch("/my_account", verificationToken, RecupRole.autRole(["client", "pre
 
 
 
+// Demande un lien de réinitialisation sans révéler si l'adresse possède un compte.
 Router.post("/mdp_oublie", async (req, res) => {
     const { email } = req.body || {};
     const normalizedEmail = typeof email === "string" ? email.trim().toLowerCase() : "";
@@ -232,6 +233,7 @@ Router.post("/mdp_oublie", async (req, res) => {
     let tokenHash;
     try {
         const token = chiffrement.randomBytes(32).toString("hex");
+        // La base ne conserve que l'empreinte du jeton ; le jeton brut est envoyé par e-mail.
         tokenHash = chiffrement.createHash("sha256").update(token).digest("hex");
         const [requestResults] = await db.query(
             "CALL demander_reinitialisation_mdp(?, ?)",
@@ -278,6 +280,7 @@ Router.post("/mdp_oublie", async (req, res) => {
     }
 });
 
+// Vérifie le jeton reçu par e-mail avant de remplacer le mot de passe et d'invalider la session.
 Router.post("/reset-password", async (req, res) => {
     const { token, mot_de_passe } = req.body || {};
     if (typeof token !== "string" || !/^[a-f0-9]{64}$/.test(token)) {
