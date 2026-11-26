@@ -26,7 +26,9 @@ app.get("/health", (req, res) => {
 
 app.get("/users", authToken, autRole(["gestionnaire"]), async (req, res) => {
     try {
-        const [users] = await db.query("SELECT id_utilisateur, nom, email, prenom, statut_compte FROM utilisateurs");
+        const [users] = await db.query(
+            "SELECT id_utilisateur, nom, email, prenom, statut_compte FROM Vue_Utilisateurs_Admin"
+        );
         res.json(users);
     } catch (error) {
         console.error("Erreur lors de la récupération des utilisateurs :", error);

@@ -1,36 +1,65 @@
 const express = require("express");
 const Router = express.Router();
+const chiffrement = require("node:crypto");
+const { Resend } = require("resend");
 const argon2 = require("argon2");
 const JWT = require("jsonwebtoken");
 const { JWT_SECRET } = process.env;
 const db = require("../db/config");
 const RecupRole = require("../middleware/autorisations");
-const { verificationToken } = require("../middleware/authentification");
+const { verificationToken, verifierTokenOptionnel} = require("../middleware/authentification");
+const EMAIL_EXPEDITEUR = process.env.RESEND_FROM_EMAIL || process.env.RESEND_FROM;
+const URL_FRONTEND = process.env.FRONTEND_URL || process.env.FRONTEND_ORIGIN;
 
-const MAX_TOKEN_LIFETIME_SECONDS = process.env.MAX_TOKEN_LIFETIME_SECONDS ? parseInt(process.env.MAX_TOKEN_LIFETIME_SECONDS) : 60 * 60;
-const IDLE_TIMEOUT_SECONDS = process.env.IDLE_TIMEOUT_SECONDS ? parseInt(process.env.IDLE_TIMEOUT_SECONDS) : 15 * 60;
+const DUREE_MAX_JETON_SECONDES = process.env.MAX_TOKEN_LIFETIME_SECONDS
+    ? parseInt(process.env.MAX_TOKEN_LIFETIME_SECONDS, 10)
+    : 60 * 60;
+const DUREE_INACTIVITE_SECONDES = process.env.IDLE_TIMEOUT_SECONDS
+    ? parseInt(process.env.IDLE_TIMEOUT_SECONDS, 10)
+    : 15 * 60;
+const DUREE_REINITIALISATION_MDP_MINUTES = 60;
+const MESSAGE_REINITIALISATION_MDP =
+    "Si un compte est associé à cette adresse, un lien de réinitialisation va être envoyé.";
+const DUREE_VALIDITE_CODE_MINUTES = 10;
+const NOMBRE_MAX_TENTATIVES_CODE = 5;
+const MDP_ERREUR_FORMAT =
+    "Le mot de passe doit contenir au moins 12 caractères, "
+    + "une majuscule, une minuscule, un chiffre et un caractère spécial";
+const LIEN_MDP_EXPIRATION = "Le lien de réinitialisation est invalide ou expiré";
+const IDENTIFIANT_UTILISE =
+    "Cet identifiant, cette adresse e-mail ou ce téléphone est déjà utilisé.";
 
-const verifierTokenOptionnel = (req, res, next) => {
-    if (!req.cookies || !req.cookies.token) {
-        return next();
-    }
+const estValideMDP = (motDePasse) =>
+    typeof motDePasse === "string" &&
+    motDePasse.length >= 12 &&
+    /[A-Z]/.test(motDePasse) &&
+    /[a-z]/.test(motDePasse) &&
+    /[0-9]/.test(motDePasse) &&
+    /[^A-Za-z0-9]/.test(motDePasse);
 
-    return verificationToken(req, res, next);
-};
 
 Router.post("/login", async (req, res) => {
-    const { identifiant, mot_de_passe } = req.body;
+    const { identifiant, mot_de_passe } = req.body || {};
+    if (!identifiant || typeof mot_de_passe !== "string" || mot_de_passe.length === 0) {
+        return res.status(400).json({ error: "Identifiant et mot de passe requis" });
+    }
     try {
-        const [rows] = await db.query("SELECT id_utilisateur, mot_de_passe FROM utilisateurs WHERE id_utilisateur = ?", [identifiant]);
-        if (rows.length === 0) {
+        const [lignes] = await db.query(
+            `SELECT id_utilisateur, mot_de_passe, role
+             FROM Vue_Authentification
+             WHERE id_utilisateur = ?
+             AND statut_compte = 'actif'`,
+            [identifiant]
+        );
+        if (lignes.length === 0) {
             return res.status(404).json({ error: "Identifiant ou mot de passe incorrect" });
         }
-        if (rows.length > 1){
+        if (lignes.length > 1){
             return res.status(406).json({error: "Entrée impossible"});
         }
 
-        const user = rows[0];
-        if (!(await argon2.verify(user.mot_de_passe, mot_de_passe))) {
+        const utilisateur = lignes[0];
+        if (!(await argon2.verify(utilisateur.mot_de_passe, mot_de_passe))) {
             return res.status(401).json({ error: "Identifiant ou mot de passe incorrect" });
         }
 
@@ -39,186 +68,468 @@ Router.post("/login", async (req, res) => {
             return res.status(500).json({ error: "La configuration du serveur est incomplète" });
         }
 
-        const role = await RecupRole.deduireRole(user.id_utilisateur);
-        if (!role) {
+        if (!utilisateur.role) {
             return res.status(403).json({ error: "Aucun rôle attribué à cet utilisateur" });
         }
 
-        const now = Math.floor(Date.now() / 1000);
-        const token = JWT.sign(
-            { id: user.id_utilisateur, role: role, lastActivity: now },
+        const maintenant = Math.floor(Date.now() / 1000);
+        const jeton = JWT.sign(
+            {
+                id: utilisateur.id_utilisateur,
+                role: utilisateur.role,
+                lastActivity: maintenant
+            },
             JWT_SECRET,
-            { expiresIn: MAX_TOKEN_LIFETIME_SECONDS }
+            { expiresIn: DUREE_MAX_JETON_SECONDES }
         );
-        res.cookie("token", token, {
+        res.cookie("token", jeton, {
             httpOnly: true,
             secure: process.env.NODE_ENV === "production",
             sameSite: "strict",
-            maxAge: IDLE_TIMEOUT_SECONDS * 1000
+            maxAge: DUREE_INACTIVITE_SECONDES * 1000
         });
-        res.json({ message: "Connexion réussie", token });
-    } catch (error) {
-        console.error("Erreur lors de la connexion :", error);
+        res.json({ message: "Connexion réussie" });
+    } catch (erreur) {
+        console.error("Erreur lors de la connexion :", erreur);
         res.status(500).json({ error: "Impossible de se connecter" });
     }
 });
 
-Router.post("/logout", verificationToken, (req, res) => {
-    res.clearCookie("token");
+Router.post("/logout", verifierTokenOptionnel, (req, res) => {
+    if (!res.user) {
+        return res.status(401).json({ error: "Utilisateur non connecté" });
+    }
+    if (req.cookies.token) {
+        res.clearCookie("token");
+    }
     res.json({ message: "Déconnexion réussie" });
 });
 
-Router.patch("/my_account", verificationToken, RecupRole.autRole(["client","preparateur", "gestionnaire"]), async (req, res) => {
-    const body = req.body || {};
-    if (body.id_utilisateur !== undefined) {
-        return res.status(400).json({ error: "id_utilisateur ne peut pas être modifié" });
+
+Router.patch("/my_account", verificationToken, RecupRole.autRole(["client", "preparateur", "gestionnaire"]),
+    async (req, res) => {
+
+        const donnees = req.body || {};
+        
+        if (donnees.id_utilisateur !== undefined) {
+            return res.status(400).json({
+                error: "id_utilisateur ne peut pas être modifié"
+            });
+        }
+
+    const modificationProfil = ["nom", "prenom", "email", "telephone"].some((champ) => donnees[champ] !== undefined);
+
+    const modificationMotDePasse = donnees.mot_de_passe !== undefined;
+
+    if (!modificationProfil && !modificationMotDePasse) {
+        return res.status(400).json({ error: "Aucun champ modifiable fourni" });
     }
 
-    const updates = [];
-    const values = [];
-
-    if (body.nom !== undefined) {
-        if (typeof body.nom !== "string") {
-            return res.status(400).json({ error: "nom doit être du texte" });
+    if (donnees.nom !== undefined) {
+        if (typeof donnees.nom !== "string") {
+            return res.status(400).json({ error: "Le nom doit être du texte" });
         }
-        updates.push("nom = ?");
-        values.push(body.nom);
     }
 
-    if (body.prenom !== undefined) {
-        if (typeof body.prenom !== "string") {
-            return res.status(400).json({ error: "prenom doit être du texte" });
+    if (donnees.prenom !== undefined) {
+        if (typeof donnees.prenom !== "string") {
+            return res.status(400).json({ error: "Le prénom doit être du texte" });
         }
-        updates.push("prenom = ?");
-        values.push(body.prenom);
     }
 
-    if (body.email !== undefined) {
-        if (typeof body.email !== "string") {
-            return res.status(400).json({ error: "email doit être du texte" });
+    if (donnees.email !== undefined) {
+        if (typeof donnees.email !== "string") {
+            return res.status(400).json({ error: "L'email doit être du texte" });
         }
-        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(body.email)) {
-            return res.status(400).json({ error: "email doit être une adresse email valide" });
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(donnees.email)) {
+            return res.status(400).json({ error: "L'email doit être une adresse email valide" });
         }
-        updates.push("email = ?");
-        values.push(body.email);
     }
 
-    if (body.telephone !== undefined) {
-        if (typeof body.telephone !== "string") {
-            return res.status(400).json({ error: "telephone doit être du texte" });
+    if (donnees.telephone !== undefined) {
+        if (typeof donnees.telephone !== "string") {
+            return res.status(400).json({ error: "Le téléphone doit être du texte" });
         }
-        updates.push("telephone = ?");
-        values.push(body.telephone);
+    }
+
+    if (modificationMotDePasse) {
+        if (
+            typeof donnees.mot_de_passe !== "string" || donnees.mot_de_passe.length === 0 || donnees.mot_de_passe.trim().length === 0
+        ) {
+            return res.status(400).json({ error: "Le nouveau mot de passe est requis" });
+        }
+        if (typeof donnees.ancien_mot_de_passe !== "string") {
+            return res.status(400).json({ error: "L'ancien mot de passe est requis" });
+        }
+        if (!estValideMDP(donnees.mot_de_passe)) {
+            return res.status(400).json({ error: MDP_ERREUR_FORMAT });
+        }
     }
 
     try {
-        if (body.mot_de_passe !== undefined) {
-            if (typeof body.mot_de_passe !== "string" || body.mot_de_passe.length === 0) {
-                return res.status(400).json({ error: "Le nouveau mot de passe est requis" });
-            }
-            if (typeof body.ancien_mot_de_passe !== "string") {
-                return res.status(400).json({ error: "L'ancien mot de passe est requis" });
-            }
-            if (body.mot_de_passe.length < 12 || !/[A-Z]/.test(body.mot_de_passe) || !/[a-z]/.test(body.mot_de_passe) || !/[0-9]/.test(body.mot_de_passe) || !/[^A-Za-z0-9]/.test(body.mot_de_passe)) {
-                return res.status(400).json({ error: "mot_de_passe doit contenir au moins 12 caractères, une majuscule, une minuscule, un chiffre et un caractère spécial" });
-            }
+        const [lignes] = await db.query(
+            `SELECT mot_de_passe, email, nom, prenom, telephone
+             FROM Vue_Profil_Utilisateur
+             WHERE id_utilisateur = ?
+             AND statut_compte = 'actif'`,
+            [req.user.id]
+        );
+        if (lignes.length !== 1) {
+            return res.status(404).json({ error: "Utilisateur non trouvé" });
+        }
 
-            const [rows] = await db.query(
-                "SELECT mot_de_passe FROM utilisateurs WHERE id_utilisateur = ?",
-                [req.user.id]
-            );
-            if (rows.length !== 1) {
-                return res.status(404).json({ error: "Utilisateur non trouvé" });
-            }
-            if (!(await argon2.verify(rows[0].mot_de_passe, body.ancien_mot_de_passe))) {
+        let empreinteMotDePasse = null;
+        if (modificationMotDePasse) {
+            if (!(await argon2.verify(lignes[0].mot_de_passe, donnees.ancien_mot_de_passe))
+            ) {
                 return res.status(401).json({ error: "Ancien mot de passe incorrect" });
             }
-
-            updates.push("mot_de_passe = ?");
-            values.push(await argon2.hash(body.mot_de_passe));
+            empreinteMotDePasse = await argon2.hash(donnees.mot_de_passe);
         }
 
-        if (updates.length === 0) {
-            return res.status(400).json({ error: "Aucun champ modifiable fourni" });
-        }
-
-        values.push(req.user.id);
         await db.query(
-            `UPDATE utilisateurs SET ${updates.join(", ")} WHERE id_utilisateur = ?`,
-            values
+            "CALL modifier_compte(?, ?, ?, ?, ?, ?)",
+            [
+                req.user.id,
+                donnees.nom === undefined ? lignes[0].nom : donnees.nom,
+                donnees.prenom === undefined ? lignes[0].prenom : donnees.prenom,
+                donnees.email === undefined ? lignes[0].email : donnees.email,
+                donnees.telephone === undefined ? lignes[0].telephone : donnees.telephone,
+                empreinteMotDePasse
+            ]
         );
 
         res.json({ message: "Compte mis à jour avec succès" });
-    } catch (error) {
-        console.error("Erreur lors de la mise à jour du compte :", error);
+    } catch (erreur) {
+        console.error("Erreur lors de la mise à jour du compte :", erreur);
         res.status(500).json({ error: "Impossible de mettre à jour le compte" });
     }
 });
 
-// Route EN maintenance pour la réinitialisation du mot de passe
-Router.get("/mdp_oublie", (req, res) => {
-    res.status(503).json({ error: "La réinitialisation du mot de passe n'est pas configurée." });
+
+
+Router.post("/mdp_oublie", async (req, res) => {
+    const { email } = req.body || {};
+    const normalizedEmail = typeof email === "string" ? email.trim().toLowerCase() : "";
+
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+        return res.json({ message: MESSAGE_REINITIALISATION_MDP });
+    }
+
+
+    if (
+        !process.env.RESEND_API_KEY || !EMAIL_EXPEDITEUR || !URL_FRONTEND
+    ) {
+        console.error(
+            "RESEND_API_KEY, RESEND_FROM_EMAIL (ou RESEND_FROM) et "
+            + "FRONTEND_URL (ou FRONTEND_ORIGIN) doivent être configurées."
+        );
+        return res.status(503).json({
+            error: "Le service de réinitialisation n'est pas configuré"
+        });
+    }
+
+    let tokenHash;
+    try {
+        const token = chiffrement.randomBytes(32).toString("hex");
+        tokenHash = chiffrement.createHash("sha256").update(token).digest("hex");
+        const [requestResults] = await db.query(
+            "CALL demander_reinitialisation_mdp(?, ?)",
+            [normalizedEmail, tokenHash]
+        );
+
+        const requestRows = requestResults[0];
+        if (!requestRows || !requestRows[0] || Number(requestRows[0].autorise) !== 1) {
+            return res.json({ message: MESSAGE_REINITIALISATION_MDP });
+        }
+
+        const resetUrl = new URL("/reset-password", URL_FRONTEND);
+        resetUrl.searchParams.set("token", token);
+
+        const resend = new Resend(process.env.RESEND_API_KEY);
+        const { error } = await resend.emails.send({
+            from: EMAIL_EXPEDITEUR,
+            to: normalizedEmail,
+            subject: "Réinitialisation de votre mot de passe",
+            text:
+                `Pour réinitialiser votre mot de passe, ouvrez ce lien `
+                + `(valable ${DUREE_REINITIALISATION_MDP_MINUTES} minutes) : ${resetUrl}`,
+            html:
+                `<p>Vous avez demandé la réinitialisation de votre mot de passe.</p>`
+                + `<p><a href="${resetUrl}">Choisir un nouveau mot de passe</a></p>`
+                + `<p>Ce lien expire dans ${DUREE_REINITIALISATION_MDP_MINUTES} minutes. `
+                + `Si vous n'êtes pas à l'origine de cette demande, ignorez cet email.</p>`
+        });
+        if (error) {
+            throw new Error(`Erreur Resend : ${error.message}`);
+        }
+
+        return res.json({ message: MESSAGE_REINITIALISATION_MDP });
+    } catch (error) {
+        if (tokenHash) {
+            try {
+                await db.query("CALL annuler_reinitialisation_mdp(?)", [tokenHash]);
+            } catch (cleanupError) {
+                console.error("Erreur lors de la suppression du lien non envoyé :", cleanupError);
+            }
+        }
+        console.error("Erreur lors de la demande de réinitialisation :", error);
+        return res.status(500).json({ error: "Impossible d'envoyer le lien de réinitialisation" });
+    }
+});
+
+Router.post("/reset-password", async (req, res) => {
+    const { token, mot_de_passe } = req.body || {};
+    if (typeof token !== "string" || !/^[a-f0-9]{64}$/.test(token)) {
+        return res.status(400).json({ error: LIEN_MDP_EXPIRATION });
+    }
+    if (!estValideMDP(mot_de_passe)) {
+        return res.status(400).json({ error: MDP_ERREUR_FORMAT });
+    }
+
+    try {
+        const tokenHash = chiffrement.createHash("sha256").update(token).digest("hex");
+        const [verificationResults] = await db.query("CALL verifier_jeton_mdp(?)", [tokenHash]);
+        const verificationRows = verificationResults[0];
+        if (!verificationRows || !verificationRows[0] || Number(verificationRows[0].valide) !== 1) {
+            return res.status(400).json({ error: LIEN_MDP_EXPIRATION });
+        }
+
+        const passwordHash = await argon2.hash(mot_de_passe);
+        await db.query("CALL reinitialiser_mdp(?, ?)", [tokenHash, passwordHash]);
+        res.clearCookie("token");
+        return res.json({ message: "Mot de passe réinitialisé avec succès" });
+    } catch (error) {
+        if (
+            error.code === "ER_SIGNAL_EXCEPTION"
+            && error.sqlMessage === "Lien invalide, expiré ou déjà utilisé"
+        ) {
+            return res.status(400).json({ error: LIEN_MDP_EXPIRATION });
+        }
+        console.error("Erreur lors de la réinitialisation du mot de passe :", error);
+        return res.status(500).json({ error: "Impossible de réinitialiser le mot de passe" });
+    }
 });
 
 
 Router.post("/register", verifierTokenOptionnel, async (req, res) => {
-    const { identifiant, email, nom, prenom, mot_de_passe, telephone ,role, adresse_principale } = req.body || {};
+    const {
+        identifiant, email, nom, prenom, mot_de_passe, telephone, role = "client",
+        numero, rue, code_postal, ville
+    } = req.body || {};
+    const emailNormalise = typeof email === "string" ? email.trim().toLowerCase() : "";
+    const adresseEstRequise = role === "client";
+
     try {
-        if (!identifiant || !email || !nom || !prenom || !mot_de_passe || !role) {
+        if (!identifiant || !emailNormalise || !nom || !prenom || !mot_de_passe || !telephone) {
             return res.status(400).json({ error: "Tous les champs requis doivent être fournis" });
         }
         if (!["client", "preparateur", "gestionnaire"].includes(role)) {
             return res.status(400).json({ error: "Rôle invalide" });
         }
         if (role !== "client" && !req.user) {
-            return res.status(401).json({ error: "Connexion d'un gestionnaire requise pour attribuer ce rôle" });
+            return res.status(401).json({
+                error: "Connexion d'un gestionnaire requise pour attribuer ce rôle"
+            });
         }
         if (role !== "client" && req.user.role !== "gestionnaire") {
             return res.status(403).json({ error: "Seul un gestionnaire peut attribuer ce rôle" });
         }
-        if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-            return res.status(400).json({ error: "email doit être une adresse email valide" });
+        if (
+            adresseEstRequise
+            && [numero, rue, code_postal, ville].some(
+                (value) => typeof value !== "string" || value.trim() === ""
+            )
+        ) {
+            return res.status(400).json({
+                error: "Le numéro, la rue, le code postal et la ville "
+                    + "de l'adresse principale sont requis."
+            });
+        }
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailNormalise)) {
+            return res.status(400).json({ error: "L'email doit être une adresse email valide" });
         }
         if (telephone && !/^\+?[0-9]{7,15}$/.test(telephone)) {
-            return res.status(400).json({ error: "telephone doit être un numéro de téléphone valide" });
+            return res.status(400).json({
+                error: "Le téléphone doit être un numéro de téléphone valide"
+            });
         }
-        if (mot_de_passe && mot_de_passe.length < 12) {
-            return res.status(400).json({ error: "mot_de_passe doit contenir au moins 12 caractères" });
+        if (adresseEstRequise && !/^[0-9]{5}$/.test(code_postal)) {
+            return res.status(400).json({ error: "Le code postal doit contenir 5 chiffres." });
         }
-        if (mot_de_passe && !/[A-Z]/.test(mot_de_passe)) {
-            return res.status(400).json({ error: "mot_de_passe doit contenir au moins une majuscule" });
-        }
-        if (mot_de_passe && !/[a-z]/.test(mot_de_passe)) {
-            return res.status(400).json({ error: "mot_de_passe doit contenir au moins une minuscule" });
-        }
-        if (mot_de_passe && !/[0-9]/.test(mot_de_passe)) {
-            return res.status(400).json({ error: "mot_de_passe doit contenir au moins un chiffre" });
-        }
-        if (mot_de_passe && !/[^A-Za-z0-9]/.test(mot_de_passe)) {
-            return res.status(400).json({ error: "mot_de_passe doit contenir au moins un caractère spécial" });
-        }
-        const password_hash = await argon2.hash(mot_de_passe);
-        await db.query("INSERT INTO utilisateurs (id_utilisateur, email, nom, prenom, telephone, mot_de_passe, statut_compte) VALUES (?, ?, ?, ?, ?, ?, ?)", [identifiant, email, nom, prenom, telephone, password_hash, "actif"]);
-        if (role == "preparateur") {
-            await db.query("INSERT INTO preparateurs (id_preparateur) VALUES (?)", [identifiant]);
-        }
-        else if (role == "gestionnaire") {
-            await db.query("INSERT INTO gestionnaires (id_gestionnaire) VALUES (?)", [identifiant]);
-        }
-        else{
-            if (adresse_principale == null || adresse_principale.trim() === "") {
-                return res.status(400).json({ error: "L'adresse principale est requise pour le rôle client." });
-            }
-            await db.query("INSERT INTO clients (id_client, adresse_principale) VALUES (?, ?)", [identifiant, adresse_principale]);
+        if (!estValideMDP(mot_de_passe)) {
+            return res.status(400).json({ error: MDP_ERREUR_FORMAT });
         }
 
-        res.status(201).json({ message: "Utilisateur créé avec succès" });
+        const hashMotDePasse = await argon2.hash(mot_de_passe);
+
+        if (role === "preparateur") {
+            await db.query(
+                "CALL creer_preparateur(?, ?, ?, ?, ?, ?, ?)",
+                [req.user.id, identifiant, emailNormalise, hashMotDePasse, telephone, nom, prenom]
+            );
+        }
+        else if (role === "gestionnaire") {
+            await db.query(
+                "CALL creer_gestionnaire(?, ?, ?, ?, ?, ?)",
+                [identifiant, emailNormalise, hashMotDePasse, telephone, nom, prenom]
+            );
+        }
+        else {
+            if (!process.env.RESEND_API_KEY || !EMAIL_EXPEDITEUR) {
+                console.error(
+                    "RESEND_API_KEY et RESEND_FROM_EMAIL (ou RESEND_FROM) "
+                    + "doivent être configurées."
+                );
+                return res.status(503).json({ error: "L'envoi des e-mails n'est pas configuré" });
+            }
+
+            const codeOtp = chiffrement.randomInt(100000, 1000000).toString();
+            const empreinteCodeOtp = await argon2.hash(codeOtp);
+            const [inscriptionsEnAttente] = await db.query(
+                `SELECT date_envoi > DATE_SUB(NOW(), INTERVAL 60 SECOND) AS recent
+                 FROM Inscription_Client_En_Attente
+                 WHERE email = ?`,
+                [emailNormalise]
+            );
+            if (
+                inscriptionsEnAttente.length > 0
+                && Number(inscriptionsEnAttente[0].recent) === 1
+            ) {
+                return res.status(429).json({
+                    error: "Un code vient d'être envoyé. "
+                        + "Réessayez dans une minute."
+                });
+            }
+
+            if (inscriptionsEnAttente.length > 0) {
+                await db.query(
+                    `UPDATE Inscription_Client_En_Attente
+                     SET id_utilisateur = ?, mdp = ?, telephone = ?, nom = ?, prenom = ?,
+                         numero = ?, rue = ?, code_postal = ?, ville = ?, code_hash = ?,
+                         tentatives = 0, date_expiration = DATE_ADD(NOW(), INTERVAL 10 MINUTE),
+                         date_envoi = NOW()
+                     WHERE email = ?`,
+                    [identifiant, hashMotDePasse, telephone, nom, prenom, numero.trim(), rue.trim(),
+                        code_postal, ville.trim(), empreinteCodeOtp, emailNormalise]
+                );
+            } else {
+                await db.query(
+                    `INSERT INTO Inscription_Client_En_Attente
+                     (email, id_utilisateur, mdp, telephone, nom, prenom, numero, rue,
+                      code_postal, ville, code_hash, date_expiration)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, DATE_ADD(NOW(), INTERVAL 10 MINUTE))`,
+                    [emailNormalise, identifiant, hashMotDePasse, telephone, nom, prenom,
+                        numero.trim(), rue.trim(), code_postal, ville.trim(), empreinteCodeOtp]
+                );
+            }
+
+            try {
+                const clientEnvoiEmail = new Resend(process.env.RESEND_API_KEY);
+                const { error: erreurEnvoi } = await clientEnvoiEmail.emails.send({
+                    from: EMAIL_EXPEDITEUR,
+                    to: emailNormalise,
+                    subject: "Votre code de validation DepotExpress",
+                    text:
+                        `Votre code de validation est ${codeOtp}. `
+                        + `Il expire dans ${DUREE_VALIDITE_CODE_MINUTES} minutes.`,
+                    html:
+                        `<p>Votre code de validation DepotExpress :</p>`
+                        + `<p><strong>${codeOtp}</strong></p>`
+                        + `<p>Il expire dans ${DUREE_VALIDITE_CODE_MINUTES} minutes.</p>`
+                });
+                if (erreurEnvoi) {
+                    throw new Error(`Erreur Resend : ${erreurEnvoi.message}`);
+                }
+            } catch (erreur) {
+                await db.query(
+                    "DELETE FROM Inscription_Client_En_Attente WHERE email = ? AND code_hash = ?",
+                    [emailNormalise, empreinteCodeOtp]
+                );
+                throw erreur;
+            }
+
+            return res.status(202).json({
+                message: "Un code de validation a été envoyé par e-mail."
+            });
+        }
+
+        return res.status(201).json({ message: "Utilisateur créé avec succès" });
+    }
+    catch (erreur) {
+        console.error("Erreur lors de l'inscription :", erreur);
+        if (erreur.code === "ER_DUP_ENTRY") {
+            return res.status(409).json({ error: IDENTIFIANT_UTILISE });
+        }
+        return res.status(500).json({ error: "Impossible de créer l'utilisateur" });
+    }
+});
+
+Router.post("/verify_email", async (req, res) => {
+    const { email, code: codeOtp } = req.body || {};
+    const emailNormalise = typeof email === "string" ? email.trim().toLowerCase() : "";
+
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailNormalise) ||
+        typeof codeOtp !== "string" || !/^\d{6}$/.test(codeOtp)) {
+        return res.status(400).json({ error: "Code invalide ou expiré" });
     }
 
-    catch (error) {
-        console.error("Erreur lors de l'inscription :", error);
-        res.status(500).json({ error: "Impossible de créer l'utilisateur" });
+    try {
+        const [lignesInscription] = await db.query(
+            `SELECT id_utilisateur, mdp, telephone, nom, prenom, numero, rue, code_postal,
+                    ville, code_hash, tentatives, date_expiration > NOW() AS non_expire
+             FROM Inscription_Client_En_Attente WHERE email = ?`,
+            [emailNormalise]
+        );
+
+        if (lignesInscription.length === 0) {
+            return res.status(400).json({ error: "Code invalide ou expiré" });
+        }
+
+        const inscription = lignesInscription[0];
+        if (Number(inscription.non_expire) !== 1) {
+            await db.query(
+                "DELETE FROM Inscription_Client_En_Attente WHERE email = ? AND code_hash = ?",
+                [emailNormalise, inscription.code_hash]
+            );
+            return res.status(400).json({ error: "Code invalide ou expiré" });
+        }
+        if (Number(inscription.tentatives) >= NOMBRE_MAX_TENTATIVES_CODE) {
+            return res.status(429).json({
+                error: "Trop de tentatives. Recommencez l'inscription."
+            });
+        }
+
+        if (!(await argon2.verify(inscription.code_hash, codeOtp))) {
+            await db.query(
+                `UPDATE Inscription_Client_En_Attente
+                 SET tentatives = tentatives + 1
+                 WHERE email = ?`,
+                [emailNormalise]
+            );
+            return res.status(400).json({ error: "Code invalide ou expiré" });
+        }
+
+        await db.query(
+            "CALL creer_client(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [inscription.id_utilisateur, emailNormalise, inscription.mdp, inscription.telephone,
+                inscription.nom, inscription.prenom, inscription.numero, inscription.rue,
+                inscription.code_postal, inscription.ville]
+        );
+        await db.query(
+            "DELETE FROM Inscription_Client_En_Attente WHERE email = ? AND code_hash = ?",
+            [emailNormalise, inscription.code_hash]
+        );
+
+        return res.status(201).json({
+            message: "E-mail validé. Vous pouvez maintenant vous connecter."
+        });
+    } catch (erreur) {
+        console.error("Erreur lors de la validation de l'inscription :", erreur);
+        if (erreur.code === "ER_DUP_ENTRY") {
+            return res.status(409).json({ error: IDENTIFIANT_UTILISE });
+        }
+        return res.status(500).json({ error: "Impossible de valider l'inscription" });
     }
 });
 

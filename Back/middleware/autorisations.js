@@ -1,28 +1,12 @@
 const db = require("../db/config");
 
 const deduireRole = async (idUtilisateur) => {
-    const [clients] = await db.query(
-        "SELECT 1 FROM Client WHERE id_client = ?",
+    const [rows] = await db.query(
+        "SELECT role FROM Vue_Authentification WHERE id_utilisateur = ? AND statut_compte = 'actif'",
         [idUtilisateur]
     );
-    if (clients.length > 0) {
-        return "client";
-    }
-
-    const [preparateurs] = await db.query(
-        "SELECT 1 FROM Preparateur WHERE id_preparateur = ?",
-        [idUtilisateur]
-    );
-    if (preparateurs.length > 0) {
-        return "preparateur";
-    }
-
-    const [gestionnaires] = await db.query(
-        "SELECT 1 FROM Gestionnaire WHERE id_gestionnaire = ?",
-        [idUtilisateur]
-    );
-    if (gestionnaires.length > 0) {
-        return "gestionnaire";
+    if (rows.length === 1) {
+        return rows[0].role;
     }
 
     return null;
