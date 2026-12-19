@@ -109,3 +109,16 @@ code {
   padding: 4px 8px;
   background: var(--code-bg);
 }
+
+.menu {
+  display: flex;
+  gap: 16px;
+  justify-content: center;
+  margin: 32px 0;
+  @media (max-width: 1024px) {
+    gap: 8px;
+    margin: 20px 0;
+  }
+  list-style: none;
+}
+

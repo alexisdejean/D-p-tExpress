@@ -115,6 +115,10 @@
     height: 18px;
   }
 
+  .login-page{
+    display: flex;
+    width: 100%;
+  }
   a {
     color: var(--text-h);
     font-size: 16px;

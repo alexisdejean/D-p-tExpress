@@ -1,0 +1,58 @@
+import React, { useState } from 'react';
+import { Link, useNavigate } from 'react-router-dom';
+import { AppelAPI } from '../service/liaison.js';
+import {Formulaire, Input} from '../components/form.jsx'
+
+const PageInscription = () => {
+  const navigate = useNavigate();
+  const [erreur, setErreur] = useState('');
+  const [envoiEnCours, setEnvoiEnCours] = useState(false);
+
+  const handleSubmit = async (event) => {
+    event.preventDefault();
+    setErreur('');
+    setEnvoiEnCours(true);
+
+    try {
+      await AppelAPI('user/register', {
+        method: 'POST',
+        body: JSON.stringify({
+          identifiant: event.currentTarget.identifiant.value,
+          mot_de_passe: event.currentTarget.password.value
+        })
+      });
+      navigate('/home');
+    } catch (error) {
+      console.error('Erreur lors de l\'inscription:', error);
+      setErreur(error instanceof Error ? error.message : 'L\'inscription a échoué.');
+    } finally {
+      setEnvoiEnCours(false);
+    }
+  };
+
+  return (
+    <div className="login-page">
+        <h1>Inscription</h1>
+        <Formulaire
+            onSubmit={handleSubmit}
+            liens={<Link to="/">Déjà un compte ? Se connecter</Link>}
+        >
+            <div>
+                <label htmlFor="identifiant">Identifiant :</label>
+                <Input type="text" name="identifiant" id="identifiant" required />
+            </div>
+            <div>
+                <label htmlFor="password">Mot de passe :</label>
+                <Input type="password" name="password" id="password" required />
+            </div>
+            <button type="submit" disabled={envoiEnCours}>
+                {envoiEnCours ? 'Inscription en cours...' : "S'inscrire"}
+            </button>
+        </Formulaire>
+        {erreur && <p role="alert">{erreur}</p>}
+    </div>
+  );
+}
+
+
+export default PageInscription;

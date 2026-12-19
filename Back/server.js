@@ -11,8 +11,12 @@ const userRoutes = require("./log_user/auth");
 const { autRole } = require("./middleware/autorisations");
 const port = Number(process.env.PORT) || 3000;
 const frontendOrigin = process.env.FRONTEND_ORIGIN || "http://localhost:5173";
+const frontendOrigins = [
+    frontendOrigin,
+    frontendOrigin.replace("://localhost", "://127.0.0.1")
+];
 
-app.use(cors({ origin: frontendOrigin, credentials: true }));
+app.use(cors({ origin: frontendOrigins, credentials: true }));
 app.use(express.json());
 app.use(cookieParser());
 app.use("/user", userRoutes);

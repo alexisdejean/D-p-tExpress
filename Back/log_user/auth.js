@@ -17,7 +17,7 @@ const DUREE_MAX_JETON_SECONDES = process.env.MAX_TOKEN_LIFETIME_SECONDS
 const DUREE_INACTIVITE_SECONDES = process.env.IDLE_TIMEOUT_SECONDS
     ? parseInt(process.env.IDLE_TIMEOUT_SECONDS, 10)
     : 15 * 60;
-const DUREE_REINITIALISATION_MDP_MINUTES = 60;
+const DUREE_REINITIALISATION_MDP_MINUTES = 30;
 const MESSAGE_REINITIALISATION_MDP =
     "Si un compte est associé à cette adresse, un lien de réinitialisation va être envoyé.";
 const DUREE_VALIDITE_CODE_MINUTES = 10;
@@ -96,9 +96,6 @@ Router.post("/login", async (req, res) => {
 });
 
 Router.post("/logout", verifierTokenOptionnel, (req, res) => {
-    if (!res.user) {
-        return res.status(401).json({ error: "Utilisateur non connecté" });
-    }
     if (req.cookies.token) {
         res.clearCookie("token");
     }
@@ -468,7 +465,7 @@ Router.post("/register", verifierTokenOptionnel, async (req, res) => {
     }
 });
 
-Router.post("/verify_email", async (req, res) => {
+Router.post("/verify_email",async (req, res) => {
     const { email, code: codeOtp } = req.body || {};
     const emailNormalise = typeof email === "string" ? email.trim().toLowerCase() : "";
 
@@ -535,5 +532,105 @@ Router.post("/verify_email", async (req, res) => {
         return res.status(500).json({ error: "Impossible de valider l'inscription" });
     }
 });
+
+
+Router.get("/voir_compte", verificationToken, RecupRole.autRole(["client", "preparateur", "gestionnaire"]), async (req, res) =>{
+    const idUser = req.user.id;
+    try {
+        const [ligne] = await db.query( "SELECT id_utilisateur, email, nom, prenom, telephone, statut_compte FROM vue_profil_utilisateur WHERE id_utilisateur = ? ", [idUser])
+        if (ligne.length !== 1){
+            return res.status(404).json({error: "Utilisateur non trouvé"})
+        }
+        return res.status(200).json(ligne[0])
+    }
+    catch (error){
+        console.error(error)
+        return res.status(500).json({error: "Erreur serveur"})
+    }
+
+});
+
+Router.get("/session", verifierTokenOptionnel, (req, res) => {
+    if (!req.user) {
+        return res.status(401).json({ error: "Utilisateur non connecté" });
+    }  
+    res.json({ id_utilisateur: req.user.id, role: req.user.role });
+});
+
+Router.patch("/maj_profil", verificationToken, async (req, res) => {
+    const donnees = req.body || {};
+    const modificationProfil = ["nom", "prenom", "email", "telephone"]
+        .some((champ) => donnees[champ] !== undefined);
+    const modificationMotDePasse = donnees.mot_de_passe !== undefined;
+
+    if (!modificationProfil && !modificationMotDePasse) {
+        return res.status(400).json({ error: "Aucun champ modifiable fourni" });
+    }
+    if (donnees.nom !== undefined && typeof donnees.nom !== "string") {
+        return res.status(400).json({ error: "Le nom doit être du texte" });
+    }
+    if (donnees.prenom !== undefined && typeof donnees.prenom !== "string") {
+        return res.status(400).json({ error: "Le prénom doit être du texte" });
+    }
+    if (donnees.email !== undefined) {
+        if (typeof donnees.email !== "string" || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(donnees.email)) {
+            return res.status(400).json({ error: "Le champ email doit être une adresse email valide" });
+        }
+    }
+    if (donnees.telephone !== undefined && typeof donnees.telephone !== "string") {
+        return res.status(400).json({ error: "Le téléphone doit être du texte" });
+    }
+
+    if (modificationMotDePasse) {
+        if (typeof donnees.mot_de_passe !== "string" || donnees.mot_de_passe.trim().length === 0) {
+            return res.status(400).json({ error: "Le nouveau mot de passe est requis" });
+        }
+        if (typeof donnees.ancien_mot_de_passe !== "string") {
+            return res.status(400).json({ error: "L'ancien mot de passe est requis" });
+        }
+        if (!estValideMDP(donnees.mot_de_passe)) {
+            return res.status(400).json({ error: MDP_ERREUR_FORMAT });
+        }
+    }
+
+    try {
+        const [lignes] = await db.query(
+            `SELECT mot_de_passe, email, nom, prenom, telephone
+             FROM Vue_Profil_Utilisateur
+             WHERE id_utilisateur = ?
+             AND statut_compte = 'actif'`,
+            [req.user.id]
+        );
+        if (lignes.length !== 1) {
+            return res.status(404).json({ error: "Utilisateur non trouvé" });
+        }
+
+        let empreinteMotDePasse = null;
+        if (modificationMotDePasse) {
+            if (!(await argon2.verify(lignes[0].mot_de_passe, donnees.ancien_mot_de_passe))) {
+                return res.status(401).json({ error: "Ancien mot de passe incorrect" });
+            }
+            empreinteMotDePasse = await argon2.hash(donnees.mot_de_passe);
+        }
+
+        await db.query(
+            "CALL modifier_compte(?, ?, ?, ?, ?, ?)",
+            [
+                req.user.id,
+                donnees.nom === undefined ? lignes[0].nom : donnees.nom,
+                donnees.prenom === undefined ? lignes[0].prenom : donnees.prenom,
+                donnees.email === undefined ? lignes[0].email : donnees.email,
+                donnees.telephone === undefined ? lignes[0].telephone : donnees.telephone,
+                empreinteMotDePasse
+            ]
+        );
+
+        res.status(200).json({ message: "Profil mis à jour avec succès" });
+    } catch (erreur) {
+        console.error("Erreur lors de la mise à jour du profil :", erreur);
+        res.status(500).json({ error: "Impossible de mettre à jour le profil" });
+    }
+});
+
 
 module.exports = Router;

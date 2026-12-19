@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { apiFetch } from '../service/liaison.js'
+import { AppelAPI } from '../service/liaison.js'
 import './password_reset.css'
 
 const MOT_DE_PASSE_INVALIDE =
@@ -15,13 +15,33 @@ const estMotDePasseValide = (motDePasse) =>
 
 function PasswordResetPage() {
   const [token] = useState(() => new URLSearchParams(window.location.search).get('token') || '')
+  const [email, setEmail] = useState('')
   const [motDePasse, setMotDePasse] = useState('')
   const [confirmation, setConfirmation] = useState('')
   const [erreur, setErreur] = useState('')
   const [succes, setSucces] = useState(false)
+  const [demandeEnvoyee, setDemandeEnvoyee] = useState(false)
   const [envoiEnCours, setEnvoiEnCours] = useState(false)
 
   const jetonValide = /^[a-f0-9]{64}$/.test(token)
+
+  async function demanderReinitialisation(event) {
+    event.preventDefault()
+    setErreur('')
+    setEnvoiEnCours(true)
+
+    try {
+      await AppelAPI('/user/mdp_oublie', {
+        method: 'POST',
+        body: JSON.stringify({ email })
+      })
+      setDemandeEnvoyee(true)
+    } catch {
+      setErreur('Impossible d’envoyer la demande. Réessayez plus tard.')
+    } finally {
+      setEnvoiEnCours(false)
+    }
+  }
 
   async function reinitialiserMotDePasse(event) {
     event.preventDefault()
@@ -44,7 +64,7 @@ function PasswordResetPage() {
 
     setEnvoiEnCours(true)
     try {
-      await apiFetch('/user/reset-password', {
+      await AppelAPI('/user/reset-password', {
         method: 'POST',
         body: JSON.stringify({ token, mot_de_passe: motDePasse })
       })
@@ -65,16 +85,58 @@ function PasswordResetPage() {
     <main className="password-reset">
       <section className="password-reset__card" aria-labelledby="password-reset-title">
         <p className="password-reset__brand">DepotExpress</p>
-        <h1 id="password-reset-title">Nouveau mot de passe</h1>
+        <h1 id="password-reset-title">
+          {!token ? 'Mot de passe oublié' : 'Nouveau mot de passe'}
+        </h1>
 
         {succes ? (
           <p className="password-reset__success" role="status">
             Ton mot de passe a été réinitialisé. Tu peux maintenant te connecter.
           </p>
+        ) : !token ? (
+          demandeEnvoyee ? (
+            <p className="password-reset__success" role="status">
+              Si un compte est associé à cette adresse, un lien de réinitialisation va être envoyé.
+            </p>
+          ) : (
+            <>
+              <p className="password-reset__intro">
+                Saisis l’adresse e-mail associée à ton compte pour recevoir un lien de réinitialisation.
+              </p>
+              <form onSubmit={demanderReinitialisation}>
+                <label htmlFor="email-reinitialisation">Adresse e-mail</label>
+                <input
+                  id="email-reinitialisation"
+                  name="email"
+                  type="email"
+                  autoComplete="email"
+                  required
+                  value={email}
+                  onChange={(event) => setEmail(event.target.value)}
+                />
+
+                {erreur && (
+                  <p className="password-reset__error" role="alert">
+                    {erreur}
+                  </p>
+                )}
+
+                <button type="submit" disabled={envoiEnCours}>
+                  {envoiEnCours ? 'Envoi en cours…' : 'Envoyer le lien'}
+                </button>
+              </form>
+              <a className="password-reset__back" href="/">Retour à la connexion</a>
+            </>
+          )
         ) : !jetonValide ? (
-          <p className="password-reset__error" role="alert">
-            Ce lien de réinitialisation est invalide ou expiré. Demande un nouveau lien.
-          </p>
+          <>
+            <p className="password-reset__error" role="alert">
+              Ce lien de réinitialisation est invalide ou expiré. Demande un nouveau lien.
+            </p>
+            <a className="password-reset__back" href="/reset-password">
+              Demander un nouveau lien
+            </a>
+          </>
         ) : (
           <>
             <p className="password-reset__intro">
